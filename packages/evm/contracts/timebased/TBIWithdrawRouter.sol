@@ -260,7 +260,13 @@ contract TBIWithdrawRouter is Ownable, ReentrancyGuard {
 
         emit WithdrawSwap(msg.sender, p.vault, p.tokenOut, p.shares, assets, amountOut, p.swapRouter);
 
-        if (assetRefund != 0) asset.safeTransfer(msg.sender, assetRefund);
+        if (assetRefund != 0) {
+            asset.safeTransfer(msg.sender, assetRefund);
+            // Same rule for the refund itself: a transfer that debits more than it sends must
+            // not be paid for out of the balance this contract held before the call.
+            uint256 assetLeft = IERC20Balance(asset).balanceOf(address(this));
+            if (assetLeft < baseAsset) revert AssetBalanceDecreased(assetLeft, baseAsset);
+        }
         if (p.tokenOut == address(0)) {
             msg.sender.safeTransferETH(amountOut);
         } else {

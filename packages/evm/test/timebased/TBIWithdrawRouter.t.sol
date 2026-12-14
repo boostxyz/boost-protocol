@@ -1010,6 +1010,35 @@ contract TBIWithdrawRouterTest is TBIWithdrawRouterFixture {
         assertEq(tokenOut.balanceOf(USER), 0);
     }
 
+    /// The same asset on the refund leg: the swap pulls nothing, so the balance check after it
+    /// passes, and it is the refund transfer that would burn its extra 1% out of the stray balance.
+    function test_Revert_RefundSpendsPreExistingAssetBalance() public {
+        MockSenderFeeToken sfee = new MockSenderFeeToken();
+        MockRedeemVault sfeeVault = new MockRedeemVault(address(sfee));
+        sfeeVault.mintShares(USER, SHARES);
+        sfee.mint(address(sfeeVault), SHARES + SHARES / 100);
+        vm.prank(USER);
+        sfeeVault.approve(address(router), SHARES);
+
+        uint256 stray = 10e6;
+        sfee.mint(address(router), stray);
+
+        MockAggregator.Plan memory plan = MockAggregator.Plan(address(sfee), 0, 0, address(tokenOut), OUT, 0);
+        WithdrawSwapParams memory p = _happyParams();
+        p.vault = address(sfeeVault);
+        p.swapCalldata = abi.encodeCall(MockAggregator.swap, (plan));
+
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(TBIWithdrawRouter.AssetBalanceDecreased.selector, stray - SHARES / 100, stray)
+        );
+        router.withdrawERC4626AndSwap(p);
+
+        assertEq(sfee.balanceOf(address(router)), stray);
+        assertEq(sfeeVault.balanceOf(USER), SHARES);
+        assertEq(tokenOut.balanceOf(USER), 0);
+    }
+
     /// ERC-777-style output token whose hook lets the recipient re-enter during the payout.
     function test_Revert_CallerReentersFromTokenHook() public {
         MockHookToken hook = new MockHookToken();

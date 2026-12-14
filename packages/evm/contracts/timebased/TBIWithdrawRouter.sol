@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: GPL-3.0
+pragma solidity ^0.8.24;
+
+import {Ownable} from "@solady/auth/Ownable.sol";
+import {ReentrancyGuard} from "@solady/utils/ReentrancyGuard.sol";
+import {SafeTransferLib} from "@solady/utils/SafeTransferLib.sol";
+
+/// @notice The ERC-4626 surface the router depends on.
+interface IERC4626Redeem {
+    function asset() external view returns (address);
+    function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
+}
+
+/// @notice EIP-2612 permit, as implemented by ERC-4626 share tokens such as Morpho vaults.
+interface IERC20Permit {
+    function permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s)
+        external;
+}
+
+/// @notice The ERC-20 surface the router reads balances through.
+interface IERC20Balance {
+    function balanceOf(address account) external view returns (uint256);
+}
+
+/// @notice Parameters for `withdrawERC4626AndSwap`. There is deliberately no owner and no receiver:
+/// the shares redeemed are always `msg.sender`'s and every payout goes to `msg.sender`.
+/// @param vault        The ERC-4626 vault to redeem from (the campaign target)
+/// @param shares       Vault shares redeemed from msg.sender
+/// @param swapRouter   Allowlisted aggregator contract: both the approval spender and the call target
+/// @param swapAmountIn Amount of `vault.asset()` the swap consumes (the amount the aggregator quote
+///                     was built for). The redeem must pay out at least this much; any excess is
+///                     returned to msg.sender as the asset.
+/// @param swapCalldata Aggregator calldata, built with this contract as sender and recipient
+/// @param tokenOut     Token msg.sender receives; address(0) = native
+/// @param minAmountOut Minimum `tokenOut` this contract must receive for msg.sender, measured by
+///                     balance delta. Must be non-zero.
+/// @param deadline     Unix time (seconds) after which the call reverts
+struct WithdrawSwapParams {
+    address vault;
+    uint256 shares;
+    address swapRouter;
+    uint256 swapAmountIn;
+    bytes swapCalldata;
+    address tokenOut;
+    uint256 minAmountOut;
+    uint256 deadline;
+}
+
+/// @notice An EIP-2612 signature over (owner = msg.sender, spender = this contract, value = shares).
+struct SharePermit {
+    uint256 deadline;
+    uint8 v;
+    bytes32 r;
+    bytes32 s;
+}
+
+/// @title TBIWithdrawRouter
+/// @notice Redeems a caller's ERC-4626 vault shares and swaps the proceeds into a token of the
+/// caller's choice through an allowlisted aggregator, in one transaction.
+/// @dev Standalone and NOT upgradeable: the code that users approve their vault shares to can
+/// never change. It lives outside the TBIForwarder because the forwarder has no room left under
+/// the EIP-170 size limit.
+///
+/// Custody model. The contract holds funds only inside a call and has no function that moves
+/// tokens other than the two withdraw entry points, which pay `msg.sender` only:
+///  - The owner (expected to be the TBIForwarder TimelockController) can change the router
+///    allowlist and nothing else. There is no rescue or sweep function, so the owner has no way to
+///    move any token or native balance. The flip side: anything sent to this contract outside a
+///    withdraw call (a mistaken transfer, a stray aggregator refund) is locked permanently.
+///  - Shares are always redeemed from `msg.sender` and every payout goes to `msg.sender`. No
+///    parameter names another owner or recipient, so a share allowance granted to this contract
+///    can only ever be spent by the wallet that granted it.
+///  - Each call ends with this contract holding exactly the asset, output-token and native
+///    balances it held before the call: all three are snapshotted up front and only the amounts
+///    above the snapshots are paid out. Balances that predate a call can therefore not be claimed
+///    by any caller, and a call cannot leave anything behind.
+///  - The aggregator is approved for exactly `swapAmountIn` of the asset for the duration of the
+///    swap and the approval is reset to zero right after, so no allowance from this contract
+///    survives a call.
+///
+/// The allowlist is the trust boundary for the swap, which is an arbitrary call with
+/// caller-supplied calldata. An allowlisted router must (a) only ever pull tokens from its direct
+/// caller, never from an address named in calldata, and (b) give this contract no standing
+/// privileges. Relay's ApprovalProxy and the LI.FI Diamond both satisfy this. The vault, by
+/// contrast, is NOT allowlisted and may be hostile: a hostile vault can only waste its caller's
+/// gas, because everything paid out is a balance delta this very call produced.
+contract TBIWithdrawRouter is Ownable, ReentrancyGuard {
+    using SafeTransferLib for address;
+
+    /// @notice Emitted when `user` redeems vault shares and swaps the proceeds in one transaction.
+    /// `assets` is what the redeem paid this contract (by balance delta); `amountOut` is the
+    /// `tokenOut` (address(0) = native) paid to `user`. The shares are burned from `user` directly
+    /// by the vault, so reward indexing sees an ordinary withdrawal.
+    event WithdrawSwap(
+        address indexed user,
+        address indexed vault,
+        address indexed tokenOut,
+        uint256 shares,
+        uint256 assets,
+        uint256 amountOut,
+        address swapRouter
+    );
+
+    /// @notice Emitted when the owner allows or disallows an aggregator router.
+    event SwapRouterAllowedSet(address indexed router, bool allowed);
+
+    /// @notice Thrown when a withdraw-and-swap is executed after its deadline
+    error DeadlineExpired();
+
+    /// @notice Thrown when `swapRouter` is not on the owner-managed allowlist
+    error SwapRouterNotWhitelisted(address router);
+
+    /// @notice Thrown when `shares` or `swapAmountIn` is zero, or `swapCalldata` is empty
+    error EmptySwap();
+
+    /// @notice Thrown when `minAmountOut` is zero, when `tokenOut` is the vault's own asset or its
+    /// share token (use a plain redeem), or when `swapRouter` is the vault, the asset, `tokenOut` or
+    /// this contract
+    error InvalidWithdrawSwap();
+
+    /// @notice Thrown when the redeem pays out less of the asset than the swap was quoted for
+    error InsufficientAssets(uint256 assets, uint256 swapAmountIn);
+
+    /// @notice Thrown when the swap delivers less than `minAmountOut`
+    error InsufficientOutput(uint256 amountOut, uint256 minAmountOut);
+
+    /// @dev Aggregator routers the owner has approved as swap targets.
+    mapping(address router => bool allowed) private _allowedSwapRouters;
+
+    /// @param owner_ The allowlist owner (the TBIForwarder TimelockController). Ownership moves
+    /// through Solady's `transferOwnership` or its two-step handover.
+    constructor(address owner_) {
+        require(owner_ != address(0), "Zero address owner");
+        _initializeOwner(owner_);
+    }
+
+    /// @notice Accept native currency so an aggregator can deliver native output. Native currency
+    /// sent outside a withdraw call is locked: no function pays out a pre-existing balance.
+    receive() external payable {}
+
+    // --- Router allowlist ---
+
+    /// @notice Allow or disallow `router` as a swap target. This is the owner's only power.
+    /// @dev The allowlist is the trust boundary for the swap's arbitrary external call. Only add a
+    /// router that pulls tokens from its direct caller alone and grants this contract no standing
+    /// privileges; never add a token, a vault or a generic multicall contract.
+    /// @param router  The aggregator contract (approval spender and call target)
+    /// @param allowed Whether the router may be used
+    function setSwapRouterAllowed(address router, bool allowed) external onlyOwner {
+        _allowedSwapRouters[router] = allowed;
+        emit SwapRouterAllowedSet(router, allowed);
+    }
+
+    /// @notice Whether `router` is currently permitted as a swap target.
+    function isSwapRouterAllowed(address router) external view returns (bool) {
+        return _allowedSwapRouters[router];
+    }
+
+    // --- Withdraw and swap ---
+
+    /// @notice Redeem `p.shares` of an ERC-4626 vault from msg.sender and swap the proceeds into
+    /// `p.tokenOut` through an allowlisted aggregator, paying msg.sender, in one transaction.
+    /// msg.sender must have approved this contract for `p.shares` of the vault's share token (the
+    /// vault address), or use `withdrawERC4626AndSwapWithPermit`.
+    /// @dev Security properties:
+    ///  - Owner and recipient are fixed to msg.sender: the redeem is
+    ///    `redeem(shares, address(this), msg.sender)` and every transfer out goes to msg.sender.
+    ///  - `assets` is the asset balance delta across the redeem, never the vault's return value,
+    ///    so a vault that over-reports (or an asset that charges a transfer fee) cannot make the
+    ///    swap spend more than actually arrived. `assets < swapAmountIn` reverts.
+    ///  - The router is approved for exactly `p.swapAmountIn` and the approval is zeroed after the
+    ///    call. A router that pulls less leaves the remainder here, and it is refunded.
+    ///  - `amountOut` is the `tokenOut` balance delta across the redeem and the swap, never router
+    ///    return data. Below `minAmountOut` reverts, so a hostile or stale route can at worst fail
+    ///    the caller's own transaction.
+    ///  - Snapshots of the asset, `tokenOut` and native balances are taken before the redeem. The
+    ///    call pays out exactly what sits above them: the full `tokenOut` delta, any asset the
+    ///    swap did not consume (redeem surplus, an under-pull, or an input refund from the
+    ///    router), and any native currency a router returned as dust. Balances that predate the
+    ///    call are never touched.
+    ///  - `nonReentrant` blocks the vault, the router and token hooks from re-entering either
+    ///    entry point. All amounts are fixed and the event is emitted before the first payout.
+    ///  - A `tokenOut` that charges a transfer fee delivers less than `amountOut` to msg.sender:
+    ///    `minAmountOut` bounds what this contract receives, not what such a token passes on.
+    /// @param p The withdraw-and-swap parameters
+    /// @return amountOut The amount of `p.tokenOut` paid to msg.sender
+    function withdrawERC4626AndSwap(WithdrawSwapParams calldata p) external nonReentrant returns (uint256 amountOut) {
+        return _withdrawERC4626AndSwap(p);
+    }
+
+    /// @notice `withdrawERC4626AndSwap` preceded by an EIP-2612 permit for exactly `p.shares`, so
+    /// no separate approval transaction and no standing allowance is needed.
+    /// @dev The permit is best-effort (try/catch): a permit is public once broadcast, and anyone
+    /// can submit it first to consume the nonce. If that happens the allowance it granted is
+    /// already in place and the call proceeds on it. Swallowing the failure is safe because the
+    /// vault's `redeem` enforces the allowance itself: with no valid permit and no allowance the
+    /// redeem reverts. The permit owner is always msg.sender, so a signature cannot be replayed
+    /// here on behalf of another wallet.
+    /// @param p      The withdraw-and-swap parameters
+    /// @param permit Signature over (owner = msg.sender, spender = this contract, value = p.shares)
+    /// @return amountOut The amount of `p.tokenOut` paid to msg.sender
+    function withdrawERC4626AndSwapWithPermit(WithdrawSwapParams calldata p, SharePermit calldata permit)
+        external
+        nonReentrant
+        returns (uint256 amountOut)
+    {
+        try IERC20Permit(p.vault)
+            .permit(msg.sender, address(this), p.shares, permit.deadline, permit.v, permit.r, permit.s) {}
+            catch {}
+        return _withdrawERC4626AndSwap(p);
+    }
+
+    function _withdrawERC4626AndSwap(WithdrawSwapParams calldata p) internal returns (uint256 amountOut) {
+        if (block.timestamp > p.deadline) revert DeadlineExpired();
+        if (!_allowedSwapRouters[p.swapRouter]) revert SwapRouterNotWhitelisted(p.swapRouter);
+        if (p.shares == 0 || p.swapAmountIn == 0 || p.swapCalldata.length == 0) revert EmptySwap();
+
+        address asset = IERC4626Redeem(p.vault).asset();
+        if (p.minAmountOut == 0 || p.tokenOut == asset || p.tokenOut == p.vault) revert InvalidWithdrawSwap();
+        // The allowlist should never hold a token, a vault or this contract; refuse them anyway so
+        // the arbitrary call can never be aimed at a contract this call also treats as a token.
+        if (
+            p.swapRouter == p.vault || p.swapRouter == asset || p.swapRouter == p.tokenOut
+                || p.swapRouter == address(this)
+        ) revert InvalidWithdrawSwap();
+
+        // Snapshot pre-existing balances so payouts only ever return this call's own proceeds.
+        uint256 baseAsset = IERC20Balance(asset).balanceOf(address(this));
+        uint256 baseOut = _balanceOf(p.tokenOut);
+        uint256 baseNative = address(this).balance;
+
+        // Burns the shares straight from msg.sender (the vault spends msg.sender's allowance to
+        // this contract). The return value is ignored in favour of the balance delta.
+        IERC4626Redeem(p.vault).redeem(p.shares, address(this), msg.sender);
+        uint256 assets = _above(IERC20Balance(asset).balanceOf(address(this)), baseAsset);
+        if (assets < p.swapAmountIn) revert InsufficientAssets(assets, p.swapAmountIn);
+
+        _executeSwap(p.swapRouter, asset, p.swapAmountIn, p.swapCalldata);
+
+        amountOut = _above(_balanceOf(p.tokenOut), baseOut);
+        if (amountOut < p.minAmountOut) revert InsufficientOutput(amountOut, p.minAmountOut);
+
+        // Fix every payout amount and emit before the first transfer out.
+        uint256 assetRefund = _above(IERC20Balance(asset).balanceOf(address(this)), baseAsset);
+        // With native output `amountOut` already is the whole native delta.
+        uint256 nativeRefund = p.tokenOut == address(0) ? 0 : _above(address(this).balance, baseNative);
+
+        emit WithdrawSwap(msg.sender, p.vault, p.tokenOut, p.shares, assets, amountOut, p.swapRouter);
+
+        if (assetRefund != 0) asset.safeTransfer(msg.sender, assetRefund);
+        if (p.tokenOut == address(0)) {
+            msg.sender.safeTransferETH(amountOut);
+        } else {
+            p.tokenOut.safeTransfer(msg.sender, amountOut);
+            if (nativeRefund != 0) msg.sender.safeTransferETH(nativeRefund);
+        }
+    }
+
+    /// @dev Approves the allowlisted router for exactly `amountIn`, relays the aggregator calldata
+    /// with no value, then resets the approval. Bubbles the router's revert data.
+    function _executeSwap(address router, address inputToken, uint256 amountIn, bytes calldata data) internal {
+        inputToken.safeApproveWithRetry(router, amountIn);
+        (bool ok, bytes memory ret) = router.call(data);
+        inputToken.safeApproveWithRetry(router, 0);
+        if (!ok) {
+            assembly ("memory-safe") {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
+    }
+
+    /// @dev This contract's balance of `token`; address(0) = native.
+    function _balanceOf(address token) internal view returns (uint256) {
+        return token == address(0) ? address(this).balance : IERC20Balance(token).balanceOf(address(this));
+    }
+
+    /// @dev `balance - base`, floored at zero so a balance that fell below its snapshot (a rebasing
+    /// token) reads as "nothing received" instead of an arithmetic panic.
+    function _above(uint256 balance, uint256 base) internal pure returns (uint256) {
+        return balance > base ? balance - base : 0;
+    }
+}

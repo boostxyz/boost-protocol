@@ -95,6 +95,26 @@ contract MockFeeOnTransferToken is ERC20 {
     }
 }
 
+/// @notice Asset that debits the sender 1% on top of every transfer (the reverse of a
+/// fee-on-transfer token: the recipient gets the full amount, the sender loses more).
+contract MockSenderFeeToken is ERC20 {
+    function name() public pure override returns (string memory) {
+        return "Sender Fee Token";
+    }
+
+    function symbol() public pure override returns (string memory) {
+        return "SFEE";
+    }
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    function _afterTokenTransfer(address from, address to, uint256 amount) internal override {
+        if (from != address(0) && to != address(0)) _burn(from, amount / 100);
+    }
+}
+
 interface ITokenReceiver {
     function onTokenReceived() external;
 }
@@ -197,6 +217,10 @@ contract ReentrantCaller is ITokenReceiver {
     TBIWithdrawRouter public immutable router;
     WithdrawSwapParams internal _params;
     bool public reenter;
+    /// @dev When set, the hook swallows the nested call's failure and records its revert data, so
+    /// a test can check that it was the guard's `Reentrancy()` and nothing else.
+    bool public catchInner;
+    bytes public innerRevert;
 
     constructor(TBIWithdrawRouter router_) {
         router = router_;
@@ -212,12 +236,32 @@ contract ReentrantCaller is ITokenReceiver {
         return router.withdrawERC4626AndSwap(p);
     }
 
+    /// @dev Like `run` with re-entry, but the hook catches the nested call instead of bubbling it.
+    function runCatchingInner(WithdrawSwapParams calldata p) external returns (uint256) {
+        _params = p;
+        reenter = true;
+        catchInner = true;
+        return router.withdrawERC4626AndSwap(p);
+    }
+
     function onTokenReceived() external {
-        if (reenter) router.withdrawERC4626AndSwap(_params);
+        if (reenter) _reenter();
     }
 
     receive() external payable {
-        if (reenter) router.withdrawERC4626AndSwap(_params);
+        if (reenter) _reenter();
+    }
+
+    function _reenter() internal {
+        if (!catchInner) {
+            router.withdrawERC4626AndSwap(_params);
+            return;
+        }
+        try router.withdrawERC4626AndSwap(_params) {
+            innerRevert = "re-entry succeeded";
+        } catch (bytes memory reason) {
+            innerRevert = reason;
+        }
     }
 }
 
@@ -935,6 +979,37 @@ contract TBIWithdrawRouterTest is TBIWithdrawRouterFixture {
         assertEq(feeVault.balanceOf(USER), 0);
     }
 
+    /// An asset that debits the router beyond the approved amount must not eat into a balance
+    /// that was sitting in the router before the call.
+    function test_Revert_SwapSpendsPreExistingAssetBalance() public {
+        MockSenderFeeToken sfee = new MockSenderFeeToken();
+        MockRedeemVault sfeeVault = new MockRedeemVault(address(sfee));
+        sfeeVault.mintShares(USER, SHARES);
+        sfee.mint(address(sfeeVault), SHARES + SHARES / 100); // covers the vault's own 1% debit
+        vm.prank(USER);
+        sfeeVault.approve(address(router), SHARES);
+
+        uint256 stray = 10e6;
+        sfee.mint(address(router), stray);
+
+        MockAggregator.Plan memory plan = MockAggregator.Plan(address(sfee), SHARES, 0, address(tokenOut), OUT, 0);
+        WithdrawSwapParams memory p = _happyParams();
+        p.vault = address(sfeeVault);
+        p.swapCalldata = abi.encodeCall(MockAggregator.swap, (plan));
+
+        // The redeem delivers SHARES in full; the router's pull then burns 1% more from this
+        // contract, which could only come out of the stray balance.
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(TBIWithdrawRouter.AssetBalanceDecreased.selector, stray - SHARES / 100, stray)
+        );
+        router.withdrawERC4626AndSwap(p);
+
+        assertEq(sfee.balanceOf(address(router)), stray);
+        assertEq(sfeeVault.balanceOf(USER), SHARES);
+        assertEq(tokenOut.balanceOf(USER), 0);
+    }
+
     /// ERC-777-style output token whose hook lets the recipient re-enter during the payout.
     function test_Revert_CallerReentersFromTokenHook() public {
         MockHookToken hook = new MockHookToken();
@@ -951,8 +1026,11 @@ contract TBIWithdrawRouterTest is TBIWithdrawRouterFixture {
         vm.expectRevert(SafeTransferLib.TransferFailed.selector);
         caller.run(p, true);
 
-        // Without re-entering, the same contract caller is paid normally.
-        assertEq(caller.run(p, false), OUT);
+        // The nested call failed on the guard itself, not for some other reason: with the hook
+        // swallowing it, the recorded revert is exactly `Reentrancy()` and the outer call, paid
+        // once, completes.
+        assertEq(caller.runCatchingInner(p), OUT);
+        assertEq(caller.innerRevert(), abi.encodeWithSelector(ReentrancyGuard.Reentrancy.selector));
         assertEq(hook.balanceOf(address(caller)), OUT);
         assertEq(hook.balanceOf(address(router)), 0);
     }
@@ -966,7 +1044,8 @@ contract TBIWithdrawRouterTest is TBIWithdrawRouterFixture {
         vm.expectRevert(SafeTransferLib.ETHTransferFailed.selector);
         caller.run(p, true);
 
-        assertEq(caller.run(p, false), OUT);
+        assertEq(caller.runCatchingInner(p), OUT);
+        assertEq(caller.innerRevert(), abi.encodeWithSelector(ReentrancyGuard.Reentrancy.selector));
         assertEq(address(caller).balance, OUT);
         assertEq(address(router).balance, 0);
     }

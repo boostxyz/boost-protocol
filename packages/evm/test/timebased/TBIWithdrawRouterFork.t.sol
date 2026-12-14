@@ -54,7 +54,8 @@ contract ForkFixedRateSwapper {
 /// (0x00000000000000000000000000000000007B1057) inside the fork, so the quote can be requested
 /// for it up front:
 ///
-///   curl -s https://api.relay.link/quote -H 'content-type: application/json' -d '{
+///   curl -s https://api.relay.link/quote/v3 -H 'content-type: application/json' \
+///     -H "x-api-key: $RELAY_API_KEY" -d '{
 ///     "user":      "0x00000000000000000000000000000000007B1057",
 ///     "recipient": "0x00000000000000000000000000000000007B1057",
 ///     "refundTo":  "0x00000000000000000000000000000000007B1057",
@@ -64,12 +65,21 @@ contract ForkFixedRateSwapper {
 ///     "amount": "100000000", "tradeType": "EXACT_INPUT"
 ///   }'
 ///
-/// The response must have exactly two steps: `approve` (ERC-20 approve of the ApprovalProxy) and
-/// `swap` with `to` = 0x5567954cd026cebfe486062cb75848e0f1c12e58 and `value` = "0". Export the
-/// `swap` step's `data` as RELAY_SWAP_CALLDATA and `details.currencyOut.minimumAmount` as
-/// RELAY_SWAP_MIN_OUT, then run the test right away at the chain head (leave
-/// WITHDRAW_ROUTER_FORK_BLOCK unset): Relay calldata embeds a short-lived deadline and a
-/// solver-signed route, so it cannot be replayed later or at an older block.
+/// `/quote/v3` needs an API key (keep it in RELAY_API_KEY, never in this file); it is the endpoint
+/// the api-server uses, and the keyless `/quote` it replaces is being retired.
+///
+/// Before exporting anything, check the quote against the pinned ApprovalProxy: Relay does not
+/// let a request choose the contract version, and the router only ever approves and calls one
+/// allowlisted address. The response must have exactly two transaction steps, both with
+/// `value` = "0": an ERC-20 `approve` on USDC whose spender is
+/// 0x5567954cd026cebfe486062cb75848e0f1c12e58, and the swap call whose `to` is that same address.
+/// If either address differs, Relay has moved to another proxy version: stop, do not export the
+/// calldata, and update the pinned address (here, in the deploy script and in the api-server)
+/// only after reviewing the new contract. Otherwise export the swap step's `data` as
+/// RELAY_SWAP_CALLDATA and `details.currencyOut.minimumAmount` as RELAY_SWAP_MIN_OUT, then run
+/// the test right away at the chain head (leave WITHDRAW_ROUTER_FORK_BLOCK unset): Relay
+/// calldata embeds a short-lived deadline and a solver-signed route, so it cannot be replayed
+/// later or at an older block.
 contract TBIWithdrawRouterForkTest is Test {
     /// @dev Relay ApprovalProxy v3.2 (approval spender and call target of the `swap` step).
     address internal constant RELAY_APPROVAL_PROXY = 0x5567954cD026CEbFE486062cb75848e0f1c12E58;

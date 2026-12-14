@@ -121,6 +121,10 @@ contract TBIWithdrawRouter is Ownable, ReentrancyGuard {
     /// @notice Thrown when the redeem pays out less of the asset than the swap was quoted for
     error InsufficientAssets(uint256 assets, uint256 swapAmountIn);
 
+    /// @notice Thrown when the swap leaves this contract holding less of the vault's asset than it
+    /// held before the call, i.e. the asset debited more than the approved `swapAmountIn`
+    error AssetBalanceDecreased(uint256 balance, uint256 baseline);
+
     /// @notice Thrown when the swap delivers less than `minAmountOut`
     error InsufficientOutput(uint256 amountOut, uint256 minAmountOut);
 
@@ -237,11 +241,20 @@ contract TBIWithdrawRouter is Ownable, ReentrancyGuard {
 
         _executeSwap(p.swapRouter, asset, p.swapAmountIn, p.swapCalldata);
 
+        // The exact approval caps the router at `swapAmountIn`, which the redeem delivered on top
+        // of the snapshot, so the asset balance cannot end below it. An asset that debits its
+        // holder beyond the transferred amount (or rebases down) could break that; refuse it
+        // rather than let a swap consume a balance that predates this call.
+        // What is left above the snapshot goes back to the caller: redeem surplus, an under-pull
+        // or an input refund from the router.
+        uint256 assetRefund = IERC20Balance(asset).balanceOf(address(this));
+        if (assetRefund < baseAsset) revert AssetBalanceDecreased(assetRefund, baseAsset);
+        assetRefund -= baseAsset;
+
         amountOut = _above(_balanceOf(p.tokenOut), baseOut);
         if (amountOut < p.minAmountOut) revert InsufficientOutput(amountOut, p.minAmountOut);
 
-        // Fix every payout amount and emit before the first transfer out.
-        uint256 assetRefund = _above(IERC20Balance(asset).balanceOf(address(this)), baseAsset);
+        // Every payout amount is fixed and the event emitted before the first transfer out.
         // With native output `amountOut` already is the whole native delta.
         uint256 nativeRefund = p.tokenOut == address(0) ? 0 : _above(address(this).balance, baseNative);
 

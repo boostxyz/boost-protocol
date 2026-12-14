@@ -62,15 +62,16 @@ contract ForkFixedRateSwapper {
 ///     "originChainId": 8453, "destinationChainId": 8453,
 ///     "originCurrency":      "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
 ///     "destinationCurrency": "0x4200000000000000000000000000000000000006",
-///     "amount": "100000000", "tradeType": "EXACT_INPUT"
+///     "amount": "100000000", "tradeType": "EXACT_INPUT",
+///     "swapContractsVersion": "v3.2"
 ///   }'
 ///
 /// `/quote/v3` needs an API key (keep it in RELAY_API_KEY, never in this file); it is the endpoint
 /// the api-server uses, and the keyless `/quote` it replaces is being retired.
 ///
-/// Before exporting anything, check the quote against the pinned ApprovalProxy: this request
-/// is the one the api-server sends, which leaves the contract version to Relay, and the router
-/// only ever approves and calls one allowlisted address. Each entry of `steps` holds its transaction as an object under `data`
+/// Before exporting anything, check the quote against the pinned ApprovalProxy: the request
+/// asks for swap contracts v3.2 as the api-server does (Relay answers 400 if that version is
+/// unavailable), and the router only ever approves and calls one allowlisted address. Each entry of `steps` holds its transaction as an object under `data`
 /// (`steps[i].data.to`, `.data.data`, `.data.value`). There must be exactly two, both of kind
 /// "transaction" with `data.value` = "0": an ERC-20 `approve` sent to USDC whose spender is
 /// 0x5567954cd026cebfe486062cb75848e0f1c12e58, and the swap call whose `data.to` is that same

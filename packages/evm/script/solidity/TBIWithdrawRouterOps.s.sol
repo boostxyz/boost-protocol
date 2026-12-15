@@ -27,9 +27,12 @@ abstract contract TBIWithdrawRouterOps is ScriptUtils {
     }
 
     /// @dev The router proxy: WITHDRAW_ROUTER_PROXY when set, else `TBIWithdrawRouter` in
-    ///      deploys/<chainId>.json. Returns address(0) when neither names a deployed contract.
+    ///      deploys/<chainId>.json. Returns address(0) when there is no override and the recorded
+    ///      address is missing or has no code (a reset or forked chain).
     function _recordedProxy() internal view returns (address proxy) {
         proxy = vm.envOr("WITHDRAW_ROUTER_PROXY", address(0));
+        // A router named explicitly must exist: a mistyped address must not read as "none".
+        require(proxy == address(0) || proxy.code.length > 0, "WITHDRAW_ROUTER_PROXY has no code on this chain");
         if (proxy == address(0)) {
             try vm.readFile(_buildJsonDeployPath()) returns (string memory json) {
                 if (vm.keyExistsJson(json, ".TBIWithdrawRouter")) {
@@ -81,7 +84,9 @@ abstract contract TBIWithdrawRouterOps is ScriptUtils {
 
         if (owner == _broadcaster()) {
             for (uint256 i; i < payloads.length; ++i) {
-                vm.broadcast();
+                // Signed by the owner itself, so a CLI signer that differs from the key this route
+                // was chosen for fails in forge instead of as an Unauthorized revert.
+                vm.broadcast(owner);
                 (bool ok, bytes memory ret) = target.call(payloads[i]);
                 if (!ok) {
                     assembly ("memory-safe") {

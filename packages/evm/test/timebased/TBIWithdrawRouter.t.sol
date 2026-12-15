@@ -269,6 +269,28 @@ contract ReentrantCaller is ITokenReceiver {
     }
 }
 
+/// @notice A caller whose token hook sends native currency to the router while it is being paid.
+contract NativeDonatingCaller is ITokenReceiver {
+    TBIWithdrawRouter internal immutable router;
+
+    constructor(TBIWithdrawRouter router_) payable {
+        router = router_;
+    }
+
+    function approveShares(address vault) external {
+        ERC20(vault).approve(address(router), type(uint256).max);
+    }
+
+    function run(WithdrawSwapParams calldata p) external returns (uint256) {
+        return router.withdrawERC4626AndSwap(p);
+    }
+
+    function onTokenReceived() external {
+        (bool ok,) = address(router).call{value: 1}("");
+        require(ok, "donation failed");
+    }
+}
+
 /// @notice Shared deployment and helpers for the unit and invariant suites.
 abstract contract TBIWithdrawRouterFixture is Test {
     TBIWithdrawRouter router;
@@ -1049,6 +1071,50 @@ contract TBIWithdrawRouterTest is TBIWithdrawRouterFixture {
         assertEq(sfee.balanceOf(address(router)), stray);
         assertEq(sfeeVault.balanceOf(USER), SHARES);
         assertEq(tokenOut.balanceOf(USER), 0);
+    }
+
+    /// The same rule for the output token: one that debits its sender on top of the payout would
+    /// be paid for out of the output balance the router held before the call.
+    function test_Revert_PayoutSpendsPreExistingOutputBalance() public {
+        MockSenderFeeToken sfee = new MockSenderFeeToken();
+        uint256 stray = OUT;
+        sfee.mint(address(router), stray);
+
+        MockAggregator.Plan memory plan = MockAggregator.Plan(address(asset), SHARES, 0, address(sfee), OUT, 0);
+        WithdrawSwapParams memory p = _happyParams();
+        p.tokenOut = address(sfee);
+        p.swapCalldata = abi.encodeCall(MockAggregator.swap, (plan));
+
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TBIWithdrawRouter.SettlementImbalance.selector, address(sfee), stray - OUT / 100, stray
+            )
+        );
+        router.withdrawERC4626AndSwap(p);
+
+        assertEq(sfee.balanceOf(address(router)), stray);
+        assertEq(vault.balanceOf(USER), SHARES);
+    }
+
+    /// Native currency that reaches the router while it pays out is in no payout, so the call
+    /// reverts rather than end with it locked here.
+    function test_Revert_NativeArrivesDuringPayout() public {
+        MockHookToken hook = new MockHookToken();
+        NativeDonatingCaller caller = new NativeDonatingCaller{value: 1}(router);
+        _fund(address(caller), SHARES);
+        caller.approveShares(address(vault));
+
+        MockAggregator.Plan memory plan = MockAggregator.Plan(address(asset), SHARES, 0, address(hook), OUT, 0);
+        WithdrawSwapParams memory p = _happyParams();
+        p.tokenOut = address(hook);
+        p.swapCalldata = abi.encodeCall(MockAggregator.swap, (plan));
+
+        vm.expectRevert(abi.encodeWithSelector(TBIWithdrawRouter.SettlementImbalance.selector, address(0), 1, 0));
+        caller.run(p);
+
+        assertEq(address(router).balance, 0);
+        assertEq(vault.balanceOf(address(caller)), SHARES);
     }
 
     /// ERC-777-style output token whose hook lets the recipient re-enter during the payout.

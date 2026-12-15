@@ -88,6 +88,11 @@ contract TBIWithdrawRouterScriptsTest is Test {
         // The implementation is locked: nobody owns it.
         assertEq(TBIWithdrawRouter(payable(impl)).owner(), address(0));
 
+        // --- an explicit proxy override that names no contract stops the script
+        vm.setEnv("WITHDRAW_ROUTER_PROXY", vm.toString(address(0xDEAD0001)));
+        vm.expectRevert("WITHDRAW_ROUTER_PROXY has no code on this chain");
+        deploy.run();
+
         // --- re-running reuses the proxy and changes nothing
         vm.setEnv("WITHDRAW_ROUTER_PROXY", vm.toString(proxy));
         deploy.run();

@@ -143,6 +143,12 @@ contract TBIWithdrawRouter is Initializable, UUPSUpgradeable, Ownable, Reentranc
     /// held before the call, i.e. the asset debited more than the approved `swapAmountIn`
     error AssetBalanceDecreased(uint256 balance, uint256 baseline);
 
+    /// @notice Thrown when a call would end with a balance other than the one it started with:
+    /// the payout debited `token` below what this contract held before the call (an output token
+    /// that charges its sender), or native currency (`token` = address(0)) arrived during the
+    /// payouts and would be left behind
+    error SettlementImbalance(address token, uint256 balance, uint256 baseline);
+
     /// @notice Thrown when the swap delivers less than `minAmountOut`
     error InsufficientOutput(uint256 amountOut, uint256 minAmountOut);
 
@@ -306,6 +312,20 @@ contract TBIWithdrawRouter is Initializable, UUPSUpgradeable, Ownable, Reentranc
             p.tokenOut.safeTransfer(msg.sender, amountOut);
             if (nativeRefund != 0) msg.sender.safeTransferETH(nativeRefund);
         }
+        _requireSettled(p.tokenOut, baseOut, baseNative);
+    }
+
+    /// @dev The payouts must leave the balances this contract held before the call. An output
+    /// token that debits more than it sends must not be paid for out of a pre-existing balance,
+    /// and native currency that arrives while paying out (from a recipient's hook) was not
+    /// counted in any payout, so it would be locked here: both revert.
+    function _requireSettled(address tokenOut, uint256 baseOut, uint256 baseNative) internal view {
+        if (tokenOut != address(0)) {
+            uint256 outLeft = IERC20Balance(tokenOut).balanceOf(address(this));
+            if (outLeft < baseOut) revert SettlementImbalance(tokenOut, outLeft, baseOut);
+        }
+        uint256 nativeLeft = address(this).balance;
+        if (nativeLeft != baseNative) revert SettlementImbalance(address(0), nativeLeft, baseNative);
     }
 
     /// @dev Approves the allowlisted router for exactly `amountIn`, relays the aggregator calldata

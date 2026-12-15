@@ -7,6 +7,10 @@ import {ERC20} from "@solady/tokens/ERC20.sol";
 import {Ownable} from "@solady/auth/Ownable.sol";
 import {ReentrancyGuard} from "@solady/utils/ReentrancyGuard.sol";
 import {SafeTransferLib} from "@solady/utils/SafeTransferLib.sol";
+import {Initializable} from "@solady/utils/Initializable.sol";
+import {UUPSUpgradeable} from "@solady/utils/UUPSUpgradeable.sol";
+import {CallContextChecker} from "@solady/utils/CallContextChecker.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
 import {MockERC20} from "contracts/shared/Mocks.sol";
 import {TBIWithdrawRouter, WithdrawSwapParams, SharePermit} from "contracts/timebased/TBIWithdrawRouter.sol";
@@ -275,6 +279,14 @@ abstract contract TBIWithdrawRouterFixture is Test {
 
     address constant OWNER = address(0xA11CE);
 
+    /// @dev A router proxy initialized in its own deployment, as the deploy script does it.
+    function _deployRouter(address owner) internal returns (TBIWithdrawRouter) {
+        address impl = address(new TBIWithdrawRouter());
+        return TBIWithdrawRouter(
+            payable(address(new ERC1967Proxy(impl, abi.encodeCall(TBIWithdrawRouter.initialize, (owner)))))
+        );
+    }
+
     function _deploy() internal {
         asset = new MockERC20();
         tokenOut = new MockERC20();
@@ -282,7 +294,7 @@ abstract contract TBIWithdrawRouterFixture is Test {
         aggregator = new MockAggregator();
         vm.deal(address(aggregator), 1_000_000 ether);
 
-        router = new TBIWithdrawRouter(OWNER);
+        router = _deployRouter(OWNER);
         vm.prank(OWNER);
         router.setSwapRouterAllowed(address(aggregator), true);
     }
@@ -1221,13 +1233,112 @@ contract TBIWithdrawRouterTest is TBIWithdrawRouterFixture {
 
     // ---------------------------------------------------------------- ownership and allowlist
 
-    function test_Constructor_SetsOwner() public view {
+    function test_Initialize_SetsOwner() public view {
         assertEq(router.owner(), OWNER);
     }
 
-    function test_Constructor_RevertsOnZeroOwner() public {
+    function test_Initialize_RevertsOnZeroOwner() public {
+        address impl = address(new TBIWithdrawRouter());
         vm.expectRevert("Zero address owner");
-        new TBIWithdrawRouter(address(0));
+        new ERC1967Proxy(impl, abi.encodeCall(TBIWithdrawRouter.initialize, (address(0))));
+    }
+
+    /// The proxy is initialized in its deployment, so nobody can take ownership afterwards.
+    function test_Initialize_CannotRunTwice() public {
+        vm.prank(ATTACKER);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        router.initialize(ATTACKER);
+        assertEq(router.owner(), OWNER);
+    }
+
+    /// The implementation itself can never be initialized, so it has no owner who could upgrade
+    /// or allowlist on it directly.
+    function test_Implementation_CannotBeInitialized() public {
+        TBIWithdrawRouter impl = new TBIWithdrawRouter();
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        impl.initialize(ATTACKER);
+        assertEq(impl.owner(), address(0));
+    }
+
+    // ---------------------------------------------------------------- upgrades
+
+    bytes32 internal constant IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+
+    function _implementation() internal view returns (address) {
+        return address(uint160(uint256(vm.load(address(router), IMPLEMENTATION_SLOT))));
+    }
+
+    function test_Upgrade_OnlyOwner() public {
+        address before = _implementation();
+        address next = address(new TBIWithdrawRouterV2Mock());
+
+        vm.prank(ATTACKER);
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        router.upgradeToAndCall(next, "");
+        assertEq(_implementation(), before);
+
+        vm.prank(OWNER);
+        router.upgradeToAndCall(next, "");
+        assertEq(_implementation(), next);
+    }
+
+    /// An upgrade keeps the proxy's address, owner and allowlist, and withdrawals keep working on
+    /// the allowance the user granted to that address.
+    function test_Upgrade_PreservesStateAndWithdrawals() public {
+        address next = address(new TBIWithdrawRouterV2Mock());
+        vm.prank(OWNER);
+        router.upgradeToAndCall(next, "");
+
+        assertEq(TBIWithdrawRouterV2Mock(payable(address(router))).version(), 2);
+        assertEq(router.owner(), OWNER);
+        assertTrue(router.isSwapRouterAllowed(address(aggregator)));
+
+        WithdrawSwapParams memory p = _happyParams();
+        vm.prank(USER);
+        assertEq(router.withdrawERC4626AndSwap(p), OUT);
+        assertEq(tokenOut.balanceOf(USER), OUT);
+        _assertRouterEmpty();
+    }
+
+    /// The upgrade power follows ownership: once handed over (to the timelock in production), the
+    /// previous owner can neither upgrade nor touch the allowlist.
+    function test_Upgrade_FollowsOwnershipTransfer() public {
+        address timelock = address(0x71AE10C);
+        vm.prank(OWNER);
+        router.transferOwnership(timelock);
+        address next = address(new TBIWithdrawRouterV2Mock());
+
+        vm.prank(OWNER);
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        router.upgradeToAndCall(next, "");
+
+        vm.prank(timelock);
+        router.upgradeToAndCall(next, "");
+        assertEq(_implementation(), next);
+    }
+
+    /// A target that is not a UUPS implementation is refused, so an upgrade cannot brick the proxy
+    /// by pointing it at an arbitrary contract.
+    function test_Upgrade_RevertsOnNonUUPSTarget() public {
+        address before = _implementation();
+        vm.prank(OWNER);
+        vm.expectRevert(UUPSUpgradeable.UpgradeFailed.selector);
+        router.upgradeToAndCall(address(asset), "");
+        assertEq(_implementation(), before);
+    }
+
+    /// Upgrades go through the proxy only: calling the implementation directly is refused.
+    function test_Upgrade_ImplementationRejectsDirectCall() public {
+        TBIWithdrawRouter impl = TBIWithdrawRouter(payable(_implementation()));
+        address next = address(new TBIWithdrawRouterV2Mock());
+        vm.expectRevert(CallContextChecker.UnauthorizedCallContext.selector);
+        impl.upgradeToAndCall(next, "");
+    }
+
+    /// The allowlist mapping is the first sequential slot; later versions may only append.
+    function test_StorageLayout_AllowlistAtSlotZero() public view {
+        bytes32 slot = keccak256(abi.encode(address(aggregator), uint256(0)));
+        assertEq(uint256(vm.load(address(router), slot)), 1);
     }
 
     function test_SetSwapRouterAllowed_OnlyOwner() public {
@@ -1282,8 +1393,17 @@ contract TBIWithdrawRouterTest is TBIWithdrawRouterFixture {
         assertEq(address(router).balance, 1 ether);
     }
 
-    /// The external surface is the two withdraw entry points, the allowlist pair and Solady's
-    /// Ownable. Any other selector (a sweep, a rescue) hits no function and reverts.
+    /// Behind the proxy a plain native transfer costs more than the 2300 gas that `transfer` and
+    /// `send` forward, so an aggregator has to pay native output with a call.
+    function test_Receive_NeedsMoreThanTransferStipend() public {
+        vm.deal(address(this), 1 ether);
+        (bool ok,) = address(router).call{value: 1, gas: 2300}("");
+        assertFalse(ok);
+        assertEq(address(router).balance, 0);
+    }
+
+    /// The external surface is the two withdraw entry points, the allowlist pair, the UUPS upgrade
+    /// and Solady's Ownable. Any other selector (a sweep, a rescue) hits no function and reverts.
     function test_NoSweepOrRescueSurface() public {
         asset.mint(address(router), 1e6);
         bytes[5] memory probes = [
@@ -1304,6 +1424,13 @@ contract TBIWithdrawRouterTest is TBIWithdrawRouterFixture {
 
 /// @notice Drives the router with random callers, amounts, router behaviours and donations, and
 /// checks every call against an exact model of who may gain or lose what.
+/// @notice A later implementation: same storage, one added view.
+contract TBIWithdrawRouterV2Mock is TBIWithdrawRouter {
+    function version() external pure returns (uint256) {
+        return 2;
+    }
+}
+
 contract TBIWithdrawRouterHandler is TBIWithdrawRouterFixture {
     address[] public actors;
 

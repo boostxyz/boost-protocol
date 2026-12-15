@@ -2,6 +2,8 @@
 pragma solidity ^0.8.24;
 
 import {Ownable} from "@solady/auth/Ownable.sol";
+import {Initializable} from "@solady/utils/Initializable.sol";
+import {UUPSUpgradeable} from "@solady/utils/UUPSUpgradeable.sol";
 import {ReentrancyGuard} from "@solady/utils/ReentrancyGuard.sol";
 import {SafeTransferLib} from "@solady/utils/SafeTransferLib.sol";
 
@@ -57,16 +59,26 @@ struct SharePermit {
 /// @title TBIWithdrawRouter
 /// @notice Redeems a caller's ERC-4626 vault shares and swaps the proceeds into a token of the
 /// caller's choice through an allowlisted aggregator, in one transaction.
-/// @dev Standalone and NOT upgradeable: the code that users approve their vault shares to can
-/// never change. It lives outside the TBIForwarder because the forwarder has no room left under
-/// the EIP-170 size limit.
+/// @dev A standalone UUPS proxy. It lives outside the TBIForwarder because the forwarder has no
+/// room left under the EIP-170 size limit.
 ///
-/// Custody model. The contract holds funds only inside a call and has no function that moves
-/// tokens other than the two withdraw entry points, which pay `msg.sender` only:
-///  - The owner (expected to be the TBIForwarder TimelockController) can change the router
-///    allowlist and nothing else. There is no rescue or sweep function, so the owner has no way to
-///    move any token or native balance. The flip side: anything sent to this contract outside a
-///    withdraw call (a mistaken transfer, a stray aggregator refund) is locked permanently.
+/// Trust model. The owner can do two things: change the router allowlist and upgrade the
+/// implementation. The upgrade is the power that matters: a new implementation runs with this
+/// proxy's address, so it could spend any vault-share allowance a wallet has left standing to the
+/// proxy. Users are therefore safe from the owner only to the extent that (a) they grant no
+/// standing allowance (`withdrawERC4626AndSwapWithPermit` signs for the exact shares and spends
+/// them in the same transaction, and an `approve` for the exact shares is used up by the call), and
+/// (b) the owner cannot upgrade without notice. The owner is meant to be the TBIForwarder
+/// TimelockController, whose delay gives users time to revoke before an upgrade lands. While the
+/// owner is any other account (an EOA or Safe during testing), that account can upgrade
+/// immediately and must be trusted like a custodian of every standing allowance.
+///
+/// Custody properties of THIS implementation. The contract holds funds only inside a call and has
+/// no function that moves tokens other than the two withdraw entry points, which pay `msg.sender`
+/// only:
+///  - There is no rescue or sweep function. Anything sent to this contract outside a withdraw
+///    call (a mistaken transfer, a stray aggregator refund) stays locked unless a later
+///    implementation adds a way out.
 ///  - Shares are always redeemed from `msg.sender` and every payout goes to `msg.sender`. No
 ///    parameter names another owner or recipient, so a share allowance granted to this contract
 ///    can only ever be spent by the wallet that granted it.
@@ -78,13 +90,19 @@ struct SharePermit {
 ///    swap and the approval is reset to zero right after, so no allowance from this contract
 ///    survives a call.
 ///
+/// Upgrade rules. State variables are append-only (shrink `__gap` by what is added); Solady's
+/// Ownable, Initializable, UUPS and ReentrancyGuard all keep their state in fixed pseudo-random
+/// slots, outside the sequential layout. Native output reaches this contract through the proxy's
+/// delegatecall, which needs more than the 2300 gas of `transfer`/`send`: an aggregator must pay
+/// native with a plain call (Relay and LI.FI do).
+///
 /// The allowlist is the trust boundary for the swap, which is an arbitrary call with
 /// caller-supplied calldata. An allowlisted router must (a) only ever pull tokens from its direct
 /// caller, never from an address named in calldata, and (b) give this contract no standing
 /// privileges. Relay's ApprovalProxy and the LI.FI Diamond both satisfy this. The vault, by
 /// contrast, is NOT allowlisted and may be hostile: a hostile vault can only waste its caller's
 /// gas, because everything paid out is a balance delta this very call produced.
-contract TBIWithdrawRouter is Ownable, ReentrancyGuard {
+contract TBIWithdrawRouter is Initializable, UUPSUpgradeable, Ownable, ReentrancyGuard {
     using SafeTransferLib for address;
 
     /// @notice Emitted when `user` redeems vault shares and swaps the proceeds in one transaction.
@@ -131,9 +149,19 @@ contract TBIWithdrawRouter is Ownable, ReentrancyGuard {
     /// @dev Aggregator routers the owner has approved as swap targets.
     mapping(address router => bool allowed) private _allowedSwapRouters;
 
-    /// @param owner_ The allowlist owner (the TBIForwarder TimelockController). Ownership moves
-    /// through Solady's `transferOwnership` or its two-step handover.
-    constructor(address owner_) {
+    /// @dev Reserved for future state variables.
+    uint256[49] private __gap;
+
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
+    }
+
+    /// @notice Set the owner of a freshly deployed proxy. Must run in the proxy's deployment
+    /// transaction (as the proxy constructor's init call) so nobody else can claim ownership.
+    /// @param owner_ The account that manages the allowlist and authorizes upgrades. Ownership
+    /// moves through Solady's `transferOwnership` or its two-step handover.
+    function initialize(address owner_) external initializer {
         require(owner_ != address(0), "Zero address owner");
         _initializeOwner(owner_);
     }
@@ -144,7 +172,7 @@ contract TBIWithdrawRouter is Ownable, ReentrancyGuard {
 
     // --- Router allowlist ---
 
-    /// @notice Allow or disallow `router` as a swap target. This is the owner's only power.
+    /// @notice Allow or disallow `router` as a swap target.
     /// @dev The allowlist is the trust boundary for the swap's arbitrary external call. Only add a
     /// router that pulls tokens from its direct caller alone and grants this contract no standing
     /// privileges; never add a token, a vault or a generic multicall contract.
@@ -159,6 +187,11 @@ contract TBIWithdrawRouter is Ownable, ReentrancyGuard {
     function isSwapRouterAllowed(address router) external view returns (bool) {
         return _allowedSwapRouters[router];
     }
+
+    // --- Upgrades ---
+
+    /// @dev Only the owner may upgrade. See the trust model in the contract docs.
+    function _authorizeUpgrade(address) internal override onlyOwner {}
 
     // --- Withdraw and swap ---
 

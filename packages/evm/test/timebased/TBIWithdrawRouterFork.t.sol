@@ -115,7 +115,13 @@ contract TBIWithdrawRouterForkTest is Test {
         vault = IForkVault(vaultAddr);
         assertEq(vault.asset(), USDC, "MORPHO_USDC_VAULT asset is not Base USDC");
 
-        deployCodeTo("TBIWithdrawRouter.sol:TBIWithdrawRouter", abi.encode(OWNER), ROUTER);
+        // Same shape as production: an ERC-1967 proxy at `ROUTER`, initialized in its deployment.
+        address impl = address(new TBIWithdrawRouter());
+        deployCodeTo(
+            "ERC1967Proxy.sol:ERC1967Proxy",
+            abi.encode(impl, abi.encodeCall(TBIWithdrawRouter.initialize, (OWNER))),
+            ROUTER
+        );
         router = TBIWithdrawRouter(ROUTER);
         assertEq(router.owner(), OWNER);
 

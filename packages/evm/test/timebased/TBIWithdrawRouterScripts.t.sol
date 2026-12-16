@@ -18,6 +18,10 @@ contract DeployHarness is DeployTBIWithdrawRouter {
     function _broadcaster() internal view override returns (address) {
         return tx.origin;
     }
+
+    function lifiDiamond() external view returns (address) {
+        return _lifiDiamond();
+    }
 }
 
 contract UpgradeHarness is UpgradeTBIWithdrawRouter {
@@ -69,12 +73,37 @@ contract TBIWithdrawRouterScriptsTest is Test {
         vm.etch(LIFI, hex"00");
         // Same label as the other script tests, so a concurrent one cannot change it under us.
         vm.setEnv("BOOST_DEPLOYMENT_SALT", "streaming-v1-feb-2-2026");
-        vm.setEnv("LIFI_DIAMOND", vm.toString(LIFI));
         vm.setEnv("WITHDRAW_ROUTER_OWNER", vm.toString(deployer));
         vm.setEnv("WITHDRAW_ROUTER_PROXY", vm.toString(address(0)));
 
-        // --- deploy under the testing owner: owned and allowlisted in one run
         DeployHarness deploy = new DeployHarness();
+
+        // --- the LI.FI Diamond is picked by chain, and it is not the same address everywhere
+        vm.setEnv("LIFI_DIAMOND", vm.toString(address(0)));
+        uint256 testChain = block.chainid;
+        uint256[7] memory shared = [uint256(1), 10, 137, 480, 8453, 42161, 42220];
+        for (uint256 i; i < shared.length; ++i) {
+            vm.chainId(shared[i]);
+            assertEq(deploy.lifiDiamond(), LIFI);
+        }
+        vm.chainId(999);
+        assertEq(deploy.lifiDiamond(), 0x0a0758d937d1059c356D4714e57F5df0239bce1A);
+        vm.chainId(4663);
+        assertEq(deploy.lifiDiamond(), 0xB477751B76CF82d00a686A1232f5fCD772414Af3);
+        vm.chainId(57073);
+        assertEq(deploy.lifiDiamond(), 0x864b314D4C5a0399368609581d3E8933a63b9232);
+
+        // A chain with no known Diamond stops the script instead of falling back to a guess...
+        vm.chainId(testChain);
+        vm.expectRevert("No LI.FI Diamond known for this chain: set LIFI_DIAMOND");
+        deploy.run();
+        // ...unless the operator names one, which also overrides the lookup on a known chain.
+        vm.setEnv("LIFI_DIAMOND", vm.toString(LIFI));
+        vm.chainId(57073);
+        assertEq(deploy.lifiDiamond(), LIFI);
+        vm.chainId(testChain);
+
+        // --- deploy under the testing owner: owned and allowlisted in one run
         vm.recordLogs();
         deploy.run();
         address proxy = _findProxy(vm.getRecordedLogs());

@@ -30,9 +30,10 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 ///      Environment variables:
 ///        BOOST_DEPLOYMENT_SALT            - CREATE2 salt (same as the other deploys)
 ///        WITHDRAW_ROUTER_OWNER            - initial owner; only read when deploying a new proxy
-///        LIFI_DIAMOND                     - LI.FI Diamond on this chain. No default: it is
-///                                           0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE on most
-///                                           chains but not all, so check LI.FI's deployments.
+///        LIFI_DIAMOND                     - optional; overrides the LI.FI Diamond. By default
+///                                           the script picks the Diamond LI.FI publishes for
+///                                           the chain it runs on (see `_lifiDiamond`) and
+///                                           refuses a chain it has no address for.
 ///        RELAY_APPROVAL_PROXY             - optional; Relay ApprovalProxy v3.2, default
 ///                                           0x5567954cd026cebfe486062cb75848e0f1c12e58
 ///        WITHDRAW_ROUTER_PROXY            - optional; an existing proxy to reuse
@@ -48,10 +49,10 @@ contract DeployTBIWithdrawRouter is TBIWithdrawRouterOps {
 
     function run() external {
         address relay = vm.envOr("RELAY_APPROVAL_PROXY", DEFAULT_RELAY_APPROVAL_PROXY);
-        address lifi = vm.envAddress("LIFI_DIAMOND");
+        address lifi = _lifiDiamond();
 
         require(relay.code.length > 0, "RELAY_APPROVAL_PROXY has no code on this chain");
-        require(lifi.code.length > 0, "LIFI_DIAMOND has no code on this chain");
+        require(lifi.code.length > 0, "LI.FI Diamond has no code on this chain");
         require(relay != lifi, "RELAY_APPROVAL_PROXY == LIFI_DIAMOND");
 
         console.log("========================================");
@@ -86,6 +87,26 @@ contract DeployTBIWithdrawRouter is TBIWithdrawRouterOps {
         }
 
         _allowlist(router, relay, lifi);
+    }
+
+    /// @dev The LI.FI Diamond for the chain the script runs on. LI.FI deploys it to
+    ///      0x1231DEB6...4EaE on most chains but not all, so the address is looked up by chain id
+    ///      rather than assumed. Source: `LiFiDiamond` in lifinance/contracts
+    ///      deployments/<network>.json (read 2026-12-16), the list behind
+    ///      https://docs.li.fi/introduction/lifi-architecture/smart-contract-addresses.
+    ///      A chain missing here reverts: add it from that list, or pass LIFI_DIAMOND.
+    function _lifiDiamond() internal view returns (address lifi) {
+        lifi = vm.envOr("LIFI_DIAMOND", address(0));
+        if (lifi != address(0)) return lifi;
+
+        uint256 id = block.chainid;
+        if (id == 1 || id == 10 || id == 137 || id == 480 || id == 8453 || id == 42161 || id == 42220) {
+            return 0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE;
+        }
+        if (id == 999) return 0x0a0758d937d1059c356D4714e57F5df0239bce1A; // HyperEVM
+        if (id == 4663) return 0xB477751B76CF82d00a686A1232f5fCD772414Af3; // Robinhood
+        if (id == 57073) return 0x864b314D4C5a0399368609581d3E8933a63b9232; // Ink
+        revert("No LI.FI Diamond known for this chain: set LIFI_DIAMOND");
     }
 
     function _deployProxy(address owner) internal returns (TBIWithdrawRouter router) {

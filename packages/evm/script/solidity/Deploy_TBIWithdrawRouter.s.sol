@@ -5,8 +5,8 @@ import "./TBIWithdrawRouterOps.s.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
 /// @title DeployTBIWithdrawRouter
-/// @notice Deploys the TBIWithdrawRouter (atomic ERC-4626 redeem + swap) as a UUPS proxy and
-///         allowlists the Relay and LI.FI routers on it.
+/// @notice Deploys the TBIWithdrawRouter (atomic ERC-4626 redeem + swap or bridge) as a UUPS proxy
+///         and allowlists the Relay and LI.FI routers and the Relay Depository on it.
 /// @dev Deploys the implementation and an ERC-1967 proxy through CREATE2. The proxy's constructor
 ///      runs `initialize(WITHDRAW_ROUTER_OWNER)`, so ownership is set in the deployment
 ///      transaction and cannot be claimed by anyone else.
@@ -36,6 +36,10 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 ///                                           refuses a chain it has no address for.
 ///        RELAY_APPROVAL_PROXY             - optional; Relay ApprovalProxy v3.2, default
 ///                                           0x5567954cd026cebfe486062cb75848e0f1c12e58
+///        RELAY_DEPOSITORY                 - optional; Relay Depository v2 for cross-chain
+///                                           withdraws, default
+///                                           0x4cd00e387622c35bddb9b4c962c136462338bc31. Skipped
+///                                           when it has no code on this chain.
 ///        WITHDRAW_ROUTER_PROXY            - optional; an existing proxy to reuse
 ///        WITHDRAW_ROUTER_ALLOWLIST_NONCE  - optional, default 0. Part of the timelock salt; bump
 ///                                           it to schedule a batch identical to one the timelock
@@ -87,6 +91,36 @@ contract DeployTBIWithdrawRouter is TBIWithdrawRouterOps {
         }
 
         _allowlist(router, relay, lifi);
+        _allowDepository(router);
+    }
+
+    /// @dev Allows the Relay Depository for cross-chain withdraws, unless it is already allowed
+    ///      or absent on this chain. A proxy still on an implementation from before bridge mode
+    ///      is left to Upgrade_TBIWithdrawRouter, which upgrades and allows in one batch.
+    function _allowDepository(TBIWithdrawRouter router) internal {
+        address depository = _relayDepository();
+        console.log("\n--- Bridge depository ---");
+        if (depository == address(0)) {
+            console.log("No Relay Depository on this chain: cross-chain withdraws stay off.");
+            return;
+        }
+        console.log("Relay Depository: ", depository);
+        try router.isBridgeDepositoryAllowed(depository) returns (bool allowed) {
+            if (allowed) {
+                console.log("Already allowed. Nothing to do.");
+                return;
+            }
+        } catch {
+            console.log("This proxy predates bridge mode: run Upgrade_TBIWithdrawRouter.");
+            return;
+        }
+
+        bytes[] memory payloads = new bytes[](1);
+        payloads[0] = abi.encodeCall(TBIWithdrawRouter.setBridgeDepositoryAllowed, (depository, true));
+        uint256 nonce = vm.envOr("WITHDRAW_ROUTER_ALLOWLIST_NONCE", uint256(0));
+        if (_ownerCall(router, payloads, DEPOSITORY_LABEL, nonce) && _isBroadcast()) {
+            require(router.isBridgeDepositoryAllowed(depository), "depository not allowed");
+        }
     }
 
     /// @dev The LI.FI Diamond for the chain the script runs on. LI.FI deploys it to

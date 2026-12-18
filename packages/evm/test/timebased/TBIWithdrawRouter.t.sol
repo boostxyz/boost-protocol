@@ -1468,7 +1468,7 @@ contract TBIWithdrawRouterTest is TBIWithdrawRouterFixture {
         assertEq(address(router).balance, 0);
     }
 
-    /// The external surface is the two withdraw entry points, the allowlist pair, the UUPS upgrade
+    /// The external surface is the withdraw entry points, the two allowlist pairs, the UUPS upgrade
     /// and Solady's Ownable. Any other selector (a sweep, a rescue) hits no function and reverts.
     function test_NoSweepOrRescueSurface() public {
         asset.mint(address(router), 1e6);

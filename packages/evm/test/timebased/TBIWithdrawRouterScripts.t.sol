@@ -52,6 +52,7 @@ contract TBIWithdrawRouterScriptsTest is Test {
 
     address internal constant RELAY = 0x5567954cD026CEbFE486062cb75848e0f1c12E58;
     address internal constant LIFI = 0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE;
+    address internal constant DEPOSITORY = 0x4cD00E387622C35bDDB9b4c962C136462338BC31;
     address internal constant SAFE = address(0x5AFE);
     uint256 internal constant DELAY = 1 days;
 
@@ -128,6 +129,27 @@ contract TBIWithdrawRouterScriptsTest is Test {
         assertEq(_impl(proxy), impl);
         assertEq(router.owner(), deployer);
 
+        // --- no Relay Depository on this chain yet, so cross-chain withdraws were left off
+        assertFalse(router.isBridgeDepositoryAllowed(DEPOSITORY));
+
+        // --- with a Depository present, the upgrade script upgrades and allows it in one run
+        vm.setEnv("RELAY_DEPOSITORY", vm.toString(DEPOSITORY));
+        vm.etch(DEPOSITORY, hex"00");
+        address previous = address(new TBIWithdrawRouterOldMock());
+        vm.prank(deployer);
+        router.upgradeToAndCall(previous, "");
+        UpgradeHarness ownerUpgrade = new UpgradeHarness();
+        ownerUpgrade.run();
+        assertEq(_impl(proxy), impl);
+        assertTrue(router.isBridgeDepositoryAllowed(DEPOSITORY));
+        assertEq(router.owner(), deployer);
+
+        // --- the deploy script allows it too, on a proxy that is already current
+        vm.prank(deployer);
+        router.setBridgeDepositoryAllowed(DEPOSITORY, false);
+        deploy.run();
+        assertTrue(router.isBridgeDepositoryAllowed(DEPOSITORY));
+
         // --- the handover refuses anything that is not a timelock
         TransferHarness transfer = new TransferHarness();
         vm.setEnv("WITHDRAW_ROUTER_NEW_OWNER", vm.toString(SAFE));
@@ -174,6 +196,7 @@ contract TBIWithdrawRouterScriptsTest is Test {
         assertEq(router.owner(), address(tl));
         assertTrue(router.isSwapRouterAllowed(RELAY));
         assertTrue(router.isSwapRouterAllowed(LIFI));
+        assertTrue(router.isBridgeDepositoryAllowed(DEPOSITORY));
 
         // --- nothing left to do
         upgrade.run();

@@ -20,6 +20,31 @@ abstract contract TBIWithdrawRouterOps is ScriptUtils {
     bytes32 internal constant ERC1967_IMPLEMENTATION_SLOT =
         0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
 
+    /// @dev Relay Depository v2, the contract cross-chain withdraws pay Relay through. Relay
+    ///      `/chains` lists it under `protocol.v2.depository`; it has this address on Ethereum,
+    ///      Optimism, Polygon, Worldchain, HyperEVM, Robinhood, Base and Arbitrum (the address the
+    ///      TBI backend pins). Confirm it against `/chains` for any other chain.
+    address internal constant DEFAULT_RELAY_DEPOSITORY = 0x4cD00E387622C35bDDB9b4c962C136462338BC31;
+
+    string internal constant DEPOSITORY_LABEL = "tbi-withdraw-router-depository";
+
+    /// @dev The Relay Depository to allow for cross-chain withdraws: RELAY_DEPOSITORY when set,
+    ///      else the default. Returns address(0) when it has no code on this chain, which leaves
+    ///      cross-chain withdraws off there.
+    function _relayDepository() internal view returns (address depository) {
+        depository = vm.envOr("RELAY_DEPOSITORY", DEFAULT_RELAY_DEPOSITORY);
+        if (depository.code.length == 0) depository = address(0);
+    }
+
+    /// @dev False also for a proxy still on an implementation from before bridge mode.
+    function _isDepositoryAllowed(TBIWithdrawRouter router, address depository) internal view returns (bool) {
+        try router.isBridgeDepositoryAllowed(depository) returns (bool allowed) {
+            return allowed;
+        } catch {
+            return false;
+        }
+    }
+
     /// @dev The key forge broadcasts with: DEPLOYER_PRIVATE_KEY when set, else the script sender.
     function _broadcaster() internal view virtual returns (address) {
         uint256 key = vm.envOr("DEPLOYER_PRIVATE_KEY", uint256(0));

@@ -568,6 +568,8 @@ contract TBIWithdrawRouterBridgeTest is Test {
         MockRedeemVault feeVault = new MockRedeemVault(address(fee));
         feeVault.mintShares(USER, SHARES);
         fee.mint(address(feeVault), SHARES);
+        // Deposits from earlier orders: what counts is what this deposit adds, not the total.
+        fee.mint(address(depository), SHARES);
         vm.prank(USER);
         feeVault.approve(address(router), SHARES);
 

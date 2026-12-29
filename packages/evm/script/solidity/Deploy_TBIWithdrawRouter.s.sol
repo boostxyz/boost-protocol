@@ -27,6 +27,24 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 ///      implementation it was first deployed with, so a fresh deploy after a code change would
 ///      create a second, unrelated router.
 ///
+///      Same address on every chain. The proxy address is a function of the CREATE2 factory
+///      (forge's 0x4e59...956C), BOOST_DEPLOYMENT_SALT, the ERC1967Proxy creation code, the
+///      implementation address (itself the salt plus the implementation's creation code,
+///      compiler metadata included) and WITHDRAW_ROUTER_OWNER. Nothing chain-specific goes in:
+///      the Relay and LI.FI addresses are allowlisted afterwards. So one salt, one owner and one
+///      build (the same commit and foundry.toml; even a comment edit in the contract changes its
+///      metadata hash) give one address everywhere. Use an owner that is the same account on
+///      every chain, such as the deployer EOA; a Safe is a different contract per chain. A chain
+///      added after the router has been upgraded gets the shared address only by deploying from
+///      the commit of the first deployment and then running Upgrade_TBIWithdrawRouter. Pin the
+///      address with WITHDRAW_ROUTER_EXPECTED_PROXY so a run that would land elsewhere stops
+///      before it sends anything.
+///
+///      Replacing a router instead of upgrading it: WITHDRAW_ROUTER_FRESH=true deploys the
+///      current build at its own address even though a router is already recorded. The old
+///      router is not touched: it keeps its owner and allowlist, and nothing points the backend
+///      away from it until TBI_WITHDRAW_ROUTER_ADDRESS is changed.
+///
 ///      Environment variables:
 ///        BOOST_DEPLOYMENT_SALT            - CREATE2 salt (same as the other deploys)
 ///        WITHDRAW_ROUTER_OWNER            - initial owner; only read when deploying a new proxy
@@ -41,6 +59,13 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 ///                                           0x4cd00e387622c35bddb9b4c962c136462338bc31. Skipped
 ///                                           when it has no code on this chain.
 ///        WITHDRAW_ROUTER_PROXY            - optional; an existing proxy to reuse
+///        WITHDRAW_ROUTER_FRESH            - optional, default false. Ignore WITHDRAW_ROUTER_PROXY
+///                                           and the recorded proxy, and deploy the current
+///                                           build (or reuse it where it is already deployed).
+///                                           Unset it again afterwards.
+///        WITHDRAW_ROUTER_EXPECTED_PROXY   - optional; the address a new proxy must get. The
+///                                           script stops before deploying if this build, salt
+///                                           and owner give any other address.
 ///        WITHDRAW_ROUTER_ALLOWLIST_NONCE  - optional, default 0. Part of the timelock salt; bump
 ///                                           it to schedule a batch identical to one the timelock
 ///                                           has already executed (e.g. re-allowing a router that
@@ -65,7 +90,13 @@ contract DeployTBIWithdrawRouter is TBIWithdrawRouterOps {
         console.log("Relay ApprovalProxy: ", relay);
         console.log("LI.FI Diamond:       ", lifi);
 
-        TBIWithdrawRouter router = TBIWithdrawRouter(payable(_recordedProxy()));
+        address existing = _recordedProxy();
+        if (existing != address(0) && vm.envOr("WITHDRAW_ROUTER_FRESH", false)) {
+            console.log("WITHDRAW_ROUTER_FRESH: ignoring the existing router", existing);
+            console.log("  -> It is left as it is; this run deploys the current build.");
+            existing = address(0);
+        }
+        TBIWithdrawRouter router = TBIWithdrawRouter(payable(existing));
         if (address(router) == address(0)) {
             router = _deployProxy(vm.envAddress("WITHDRAW_ROUTER_OWNER"));
         } else {
@@ -148,13 +179,19 @@ contract DeployTBIWithdrawRouter is TBIWithdrawRouterOps {
 
         bytes memory implCode = type(TBIWithdrawRouter).creationCode;
         address impl = _getCreate2Address(implCode, "");
-        if (_deploy2(implCode, "")) console.log("  -> Deployed implementation");
 
         // The init call is a constructor argument, so the proxy is owned from its first block.
         bytes memory proxyCode = type(ERC1967Proxy).creationCode;
         bytes memory proxyArgs = abi.encode(impl, abi.encodeCall(TBIWithdrawRouter.initialize, (owner)));
         address proxy = _getCreate2Address(proxyCode, proxyArgs);
         console.log("TBIWithdrawRouter:    ", proxy);
+
+        // Checked before anything is sent: a different build, salt or owner must not quietly
+        // put this chain's router at an address of its own.
+        address expected = vm.envOr("WITHDRAW_ROUTER_EXPECTED_PROXY", address(0));
+        require(expected == address(0) || expected == proxy, "proxy address != WITHDRAW_ROUTER_EXPECTED_PROXY");
+
+        if (_deploy2(implCode, "")) console.log("  -> Deployed implementation");
         if (_deploy2(proxyCode, proxyArgs)) console.log("  -> Deployed proxy");
 
         require(proxy.code.length > 0, "proxy has no code after deploy");

@@ -129,6 +129,8 @@ contract TBIWithdrawRouterScriptsTest is Test {
         assertEq(_impl(proxy), impl);
         assertEq(router.owner(), deployer);
 
+        _assertFreshDeploy(deploy, proxy, impl);
+
         // --- no Relay Depository on this chain yet, so cross-chain withdraws were left off
         assertFalse(router.isBridgeDepositoryAllowed(DEPOSITORY));
 
@@ -201,6 +203,44 @@ contract TBIWithdrawRouterScriptsTest is Test {
         // --- nothing left to do
         upgrade.run();
         assertEq(_impl(proxy), impl);
+    }
+
+    /// @dev A second router beside the existing one, and the address pin that guards it.
+    function _assertFreshDeploy(DeployHarness deploy, address proxy, address impl) internal {
+        address deployer = tx.origin;
+        TBIWithdrawRouter router = TBIWithdrawRouter(payable(proxy));
+
+        // --- a pinned address stops a deploy that would land anywhere else, before it sends
+        address otherOwner = address(0xB0B);
+        vm.setEnv("WITHDRAW_ROUTER_OWNER", vm.toString(otherOwner));
+        vm.setEnv("WITHDRAW_ROUTER_FRESH", "true");
+        vm.setEnv("WITHDRAW_ROUTER_EXPECTED_PROXY", vm.toString(proxy));
+        vm.recordLogs();
+        vm.expectRevert("proxy address != WITHDRAW_ROUTER_EXPECTED_PROXY");
+        deploy.run();
+        assertEq(vm.getRecordedLogs().length, 0);
+
+        // --- a fresh deploy ignores the existing router and leaves it exactly as it was
+        vm.setEnv("WITHDRAW_ROUTER_EXPECTED_PROXY", vm.toString(address(0)));
+        vm.recordLogs();
+        deploy.run();
+        address second = _findProxy(vm.getRecordedLogs());
+        assertTrue(second != proxy);
+        assertEq(TBIWithdrawRouter(payable(second)).owner(), otherOwner);
+        assertEq(_impl(second), impl);
+        assertEq(_impl(proxy), impl);
+        assertEq(router.owner(), deployer);
+        assertTrue(router.isSwapRouterAllowed(RELAY));
+
+        // --- the same build, salt and owner give that address again, so the pin passes
+        vm.setEnv("WITHDRAW_ROUTER_EXPECTED_PROXY", vm.toString(second));
+        deploy.run();
+        assertEq(TBIWithdrawRouter(payable(second)).owner(), otherOwner);
+
+        // --- without the flag the named router is the one the script works on again
+        vm.setEnv("WITHDRAW_ROUTER_FRESH", "false");
+        vm.setEnv("WITHDRAW_ROUTER_EXPECTED_PROXY", vm.toString(address(0)));
+        vm.setEnv("WITHDRAW_ROUTER_OWNER", vm.toString(deployer));
     }
 
     /// @dev The proxy is the contract that emitted Solady's OwnershipTransferred on initialize.

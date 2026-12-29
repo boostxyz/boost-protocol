@@ -237,6 +237,12 @@ contract TBIWithdrawRouterScriptsTest is Test {
         deploy.run();
         assertEq(TBIWithdrawRouter(payable(second)).owner(), otherOwner);
 
+        // --- the flag ignores WITHDRAW_ROUTER_PROXY outright, even one that names no contract
+        vm.setEnv("WITHDRAW_ROUTER_PROXY", vm.toString(address(0xDEAD0001)));
+        deploy.run();
+        assertEq(TBIWithdrawRouter(payable(second)).owner(), otherOwner);
+        vm.setEnv("WITHDRAW_ROUTER_PROXY", vm.toString(proxy));
+
         // --- without the flag the named router is the one the script works on again
         vm.setEnv("WITHDRAW_ROUTER_FRESH", "false");
         vm.setEnv("WITHDRAW_ROUTER_EXPECTED_PROXY", vm.toString(address(0)));

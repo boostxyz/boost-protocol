@@ -90,11 +90,13 @@ contract DeployTBIWithdrawRouter is TBIWithdrawRouterOps {
         console.log("Relay ApprovalProxy: ", relay);
         console.log("LI.FI Diamond:       ", lifi);
 
-        address existing = _recordedProxy();
-        if (existing != address(0) && vm.envOr("WITHDRAW_ROUTER_FRESH", false)) {
-            console.log("WITHDRAW_ROUTER_FRESH: ignoring the existing router", existing);
-            console.log("  -> It is left as it is; this run deploys the current build.");
-            existing = address(0);
+        // The flag is read first: a fresh deploy ignores WITHDRAW_ROUTER_PROXY entirely, so it
+        // must not fail on one that names no contract here.
+        address existing;
+        if (vm.envOr("WITHDRAW_ROUTER_FRESH", false)) {
+            console.log("WITHDRAW_ROUTER_FRESH: any existing router is ignored and left as it is.");
+        } else {
+            existing = _recordedProxy();
         }
         TBIWithdrawRouter router = TBIWithdrawRouter(payable(existing));
         if (address(router) == address(0)) {

@@ -227,6 +227,10 @@ contract TBIWithdrawRouter is Initializable, UUPSUpgradeable, Ownable, Reentranc
     /// `left` is what remained of the redeemed `assets` after the deposit
     error BridgeAmountMismatch(uint256 assets, uint256 left, uint256 bridgeAmountIn);
 
+    /// @notice Thrown when the depository ended up holding less of the asset than the deposit it
+    /// recorded for the order (an asset that charges a transfer fee)
+    error BridgeDepositShortfall(uint256 received, uint256 bridgeAmountIn);
+
     /// @dev Aggregator routers the owner has approved as swap targets.
     mapping(address router => bool allowed) private _allowedSwapRouters;
 
@@ -394,19 +398,14 @@ contract TBIWithdrawRouter is Initializable, UUPSUpgradeable, Ownable, Reentranc
 
         emit WithdrawSwap(msg.sender, p.vault, p.tokenOut, p.shares, assets, amountOut, p.swapRouter);
 
-        if (assetRefund != 0) {
-            asset.safeTransfer(msg.sender, assetRefund);
-            // Same rule for the refund itself: a transfer that debits more than it sends must
-            // not be paid for out of the balance this contract held before the call.
-            uint256 assetLeft = IERC20Balance(asset).balanceOf(address(this));
-            if (assetLeft < baseAsset) revert AssetBalanceDecreased(assetLeft, baseAsset);
-        }
+        if (assetRefund != 0) asset.safeTransfer(msg.sender, assetRefund);
         if (p.tokenOut == address(0)) {
             msg.sender.safeTransferETH(amountOut);
         } else {
             p.tokenOut.safeTransfer(msg.sender, amountOut);
             if (nativeRefund != 0) msg.sender.safeTransferETH(nativeRefund);
         }
+        _requireAssetKept(asset, baseAsset);
         _requireSettled(p.tokenOut, baseOut, baseNative);
     }
 
@@ -428,6 +427,9 @@ contract TBIWithdrawRouter is Initializable, UUPSUpgradeable, Ownable, Reentranc
     ///  - The depository is approved for exactly `p.bridgeAmountIn` and the approval is zeroed
     ///    after the call. The call reverts unless exactly that amount left this contract, so the
     ///    amount Relay credits to the order is the amount the caller agreed to.
+    ///  - The call also reverts unless the depository's own asset balance grew by at least that
+    ///    amount. Relay credits the nominal amount, so an asset that charges a transfer fee would
+    ///    otherwise leave the order funded short of what it was credited, and unfilled.
     ///  - Everything else the redeem paid out is returned to msg.sender as the asset, and the
     ///    call ends with the asset and native balances this contract started with.
     ///  - NOT enforced here: what the order pays out, where and to whom. See the bridge notes in
@@ -476,19 +478,7 @@ contract TBIWithdrawRouter is Initializable, UUPSUpgradeable, Ownable, Reentranc
         uint256 assets = _above(IERC20Balance(asset).balanceOf(address(this)), baseAsset);
         if (assets < p.bridgeAmountIn) revert InsufficientAssets(assets, p.bridgeAmountIn);
 
-        asset.safeApproveWithRetry(p.depository, p.bridgeAmountIn);
-        IRelayDepository(p.depository).depositErc20(msg.sender, asset, p.bridgeAmountIn, p.orderId);
-        asset.safeApproveWithRetry(p.depository, 0);
-
-        // Exactly `bridgeAmountIn` must have left: less would credit the order with an amount
-        // other than the one quoted, more is impossible under the exact approval unless the
-        // asset debits its holder beyond the transferred amount.
-        uint256 left = IERC20Balance(asset).balanceOf(address(this));
-        if (left < baseAsset) revert AssetBalanceDecreased(left, baseAsset);
-        left -= baseAsset;
-        if (left > assets || assets - left != p.bridgeAmountIn) {
-            revert BridgeAmountMismatch(assets, left, p.bridgeAmountIn);
-        }
+        uint256 left = _depositForOrder(asset, p, baseAsset, assets);
         bridged = p.bridgeAmountIn;
 
         // A depository has no reason to send native currency here; return any that arrived
@@ -497,14 +487,49 @@ contract TBIWithdrawRouter is Initializable, UUPSUpgradeable, Ownable, Reentranc
 
         emit WithdrawBridge(msg.sender, p.vault, p.depository, asset, p.shares, assets, bridged, p.orderId);
 
-        if (left != 0) {
-            asset.safeTransfer(msg.sender, left);
-            uint256 assetLeft = IERC20Balance(asset).balanceOf(address(this));
-            if (assetLeft < baseAsset) revert AssetBalanceDecreased(assetLeft, baseAsset);
-        }
+        if (left != 0) asset.safeTransfer(msg.sender, left);
         if (nativeRefund != 0) msg.sender.safeTransferETH(nativeRefund);
+        _requireAssetKept(asset, baseAsset);
         uint256 nativeLeft = address(this).balance;
         if (nativeLeft != baseNative) revert SettlementImbalance(address(0), nativeLeft, baseNative);
+    }
+
+    /// @dev Deposits `p.bridgeAmountIn` of `asset` for the order under an exact approval that is
+    /// zeroed again, crediting msg.sender, and checks both ends of the transfer.
+    /// @param baseAsset This contract's asset balance before the redeem
+    /// @param assets    What the redeem delivered on top of it
+    /// @return left What remains of `assets` here, to be refunded
+    function _depositForOrder(address asset, WithdrawBridgeParams calldata p, uint256 baseAsset, uint256 assets)
+        internal
+        returns (uint256 left)
+    {
+        uint256 baseDeposited = IERC20Balance(asset).balanceOf(p.depository);
+        asset.safeApproveWithRetry(p.depository, p.bridgeAmountIn);
+        IRelayDepository(p.depository).depositErc20(msg.sender, asset, p.bridgeAmountIn, p.orderId);
+        asset.safeApproveWithRetry(p.depository, 0);
+
+        // Exactly `bridgeAmountIn` must have left: less would credit the order with an amount
+        // other than the one quoted, more is impossible under the exact approval unless the
+        // asset debits its holder beyond the transferred amount.
+        left = IERC20Balance(asset).balanceOf(address(this));
+        if (left < baseAsset) revert AssetBalanceDecreased(left, baseAsset);
+        left -= baseAsset;
+        if (left > assets || assets - left != p.bridgeAmountIn) {
+            revert BridgeAmountMismatch(assets, left, p.bridgeAmountIn);
+        }
+        // And it must have arrived in full: the depository credits the amount it was told, not
+        // the amount it received.
+        uint256 received = _above(IERC20Balance(asset).balanceOf(p.depository), baseDeposited);
+        if (received < p.bridgeAmountIn) revert BridgeDepositShortfall(received, p.bridgeAmountIn);
+    }
+
+    /// @dev Read after the last payout, so it covers the asset refund and anything a payout's
+    /// recipient does while it runs: an asset that debits more than it sends, or that the
+    /// recipient can make debit this contract, must not be paid for out of the balance this
+    /// contract held before the call.
+    function _requireAssetKept(address asset, uint256 baseAsset) internal view {
+        uint256 assetLeft = IERC20Balance(asset).balanceOf(address(this));
+        if (assetLeft < baseAsset) revert AssetBalanceDecreased(assetLeft, baseAsset);
     }
 
     /// @dev The payouts must leave the balances this contract held before the call. An output

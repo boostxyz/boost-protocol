@@ -15,7 +15,52 @@ import {
     WithdrawSwapParams,
     SharePermit
 } from "contracts/timebased/TBIWithdrawRouter.sol";
-import {MockRedeemVault, MockSenderFeeToken, MockAggregator} from "./TBIWithdrawRouter.t.sol";
+import {MockRedeemVault, MockSenderFeeToken, MockFeeOnTransferToken, MockAggregator} from "./TBIWithdrawRouter.t.sol";
+
+/// @notice Asset anyone can make debit a holder, standing in for a token whose balances can be
+/// moved down from outside (a rebase the caller can trigger).
+contract MockDebitableToken is ERC20 {
+    function name() public pure override returns (string memory) {
+        return "Debitable Token";
+    }
+
+    function symbol() public pure override returns (string memory) {
+        return "DEBIT";
+    }
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    function debit(address from, uint256 amount) external {
+        _burn(from, amount);
+    }
+}
+
+/// @notice A caller whose native-currency receive hook debits the router's asset balance.
+contract DebitOnReceiveCaller {
+    TBIWithdrawRouter internal immutable router;
+    MockDebitableToken internal immutable token;
+
+    constructor(TBIWithdrawRouter router_, MockDebitableToken token_) {
+        router = router_;
+        token = token_;
+    }
+
+    receive() external payable {
+        token.debit(address(router), 1);
+    }
+
+    function bridge(WithdrawBridgeParams calldata p) external {
+        ERC20(p.vault).approve(address(router), p.shares);
+        router.withdrawERC4626AndBridge(p);
+    }
+
+    function swap(WithdrawSwapParams calldata p) external {
+        ERC20(p.vault).approve(address(router), p.shares);
+        router.withdrawERC4626AndSwap(p);
+    }
+}
 
 /// @notice Stand-in for Relay's Depository: `depositErc20` pulls from its caller and records the
 /// deposit. Knobs make it misbehave: pull a share of the amount, hand tokens or native currency
@@ -514,6 +559,79 @@ contract TBIWithdrawRouterBridgeTest is Test {
         vm.prank(USER);
         vm.expectRevert(abi.encodeWithSelector(TBIWithdrawRouter.BridgeAmountMismatch.selector, SHARES, 49.5e6, 50e6));
         router.withdrawERC4626AndBridge(p);
+    }
+
+    /// Relay credits the nominal amount. An asset that charges a transfer fee would leave the
+    /// depository holding less than the order was credited, so the order could not be filled.
+    function test_Revert_DepositoryReceivesLessThanCredited() public {
+        MockFeeOnTransferToken fee = new MockFeeOnTransferToken();
+        MockRedeemVault feeVault = new MockRedeemVault(address(fee));
+        feeVault.mintShares(USER, SHARES);
+        fee.mint(address(feeVault), SHARES);
+        vm.prank(USER);
+        feeVault.approve(address(router), SHARES);
+
+        // The redeem lands 99e6 here; 50e6 leaves this contract in full and 49.5e6 arrives.
+        WithdrawBridgeParams memory p = _params(SHARES, 50e6);
+        p.vault = address(feeVault);
+        vm.prank(USER);
+        vm.expectRevert(abi.encodeWithSelector(TBIWithdrawRouter.BridgeDepositShortfall.selector, 49.5e6, 50e6));
+        router.withdrawERC4626AndBridge(p);
+
+        assertEq(feeVault.balanceOf(USER), SHARES);
+        assertEq(depository.depositCount(), 0);
+    }
+
+    /// The asset balance is read after the last payout: a caller whose receive hook makes the
+    /// asset debit this contract must not walk away with a balance that predates the call.
+    function test_Revert_NativeRefundHookDebitsPreExistingAsset() public {
+        (MockDebitableToken debitable, MockRedeemVault debitVault, DebitOnReceiveCaller caller) = _debitSetup();
+        vm.deal(address(depository), 1 ether);
+        depository.setNativeBack(1);
+
+        WithdrawBridgeParams memory p = _params(SHARES, SHARES);
+        p.vault = address(debitVault);
+        vm.expectRevert(abi.encodeWithSelector(TBIWithdrawRouter.AssetBalanceDecreased.selector, 10e6 - 1, 10e6));
+        caller.bridge(p);
+
+        assertEq(debitable.balanceOf(address(router)), 10e6);
+        assertEq(debitVault.balanceOf(address(caller)), SHARES);
+    }
+
+    /// The same hook on the swap entry point, where the native payout is the swap's output.
+    function test_Revert_NativePayoutHookDebitsPreExistingAsset() public {
+        (MockDebitableToken debitable, MockRedeemVault debitVault, DebitOnReceiveCaller caller) = _debitSetup();
+        vm.deal(address(aggregator), 1 ether);
+
+        MockAggregator.Plan memory plan = MockAggregator.Plan(address(debitable), SHARES, 0, address(0), 1e9, 0);
+        WithdrawSwapParams memory p = WithdrawSwapParams({
+            vault: address(debitVault),
+            shares: SHARES,
+            swapRouter: address(aggregator),
+            swapAmountIn: SHARES,
+            swapCalldata: abi.encodeCall(MockAggregator.swap, (plan)),
+            tokenOut: address(0),
+            minAmountOut: 1e9,
+            deadline: block.timestamp + 1 hours
+        });
+        vm.expectRevert(abi.encodeWithSelector(TBIWithdrawRouter.AssetBalanceDecreased.selector, 10e6 - 1, 10e6));
+        caller.swap(p);
+
+        assertEq(debitable.balanceOf(address(router)), 10e6);
+        assertEq(debitVault.balanceOf(address(caller)), SHARES);
+    }
+
+    /// @dev A debitable asset, its vault, a caller holding SHARES, and 10e6 stray in the router.
+    function _debitSetup()
+        internal
+        returns (MockDebitableToken debitable, MockRedeemVault debitVault, DebitOnReceiveCaller caller)
+    {
+        debitable = new MockDebitableToken();
+        debitVault = new MockRedeemVault(address(debitable));
+        caller = new DebitOnReceiveCaller(router, debitable);
+        debitVault.mintShares(address(caller), SHARES);
+        debitable.mint(address(debitVault), SHARES);
+        debitable.mint(address(router), 10e6);
     }
 
     // ---------------------------------------------------------------- custody
